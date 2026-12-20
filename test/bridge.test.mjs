@@ -301,13 +301,14 @@ test("pi 没登录（No API key found）：401 并提示 pi auth login", async (
 	await bridge.close();
 });
 
-test("调用方放弃：通知 pi abort，会话等 pi 收尾后再接新请求", async (t) => {
+test("首包前调用方放弃：返回 499，通知 pi abort，会话等 pi 收尾后再接新请求", async (t) => {
+	const started = Promise.withResolvers();
 	const { bridge, spawned } = await setup(t, (index) => [
 		(pi) => {
 			pi.runStart();
 			if (index === 0) {
 				pi.emitEvent({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending" } });
-				pi.emitEvent({ type: "message_update", usage: {}, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial" } });
+				started.resolve();
 				return;
 			}
 			pi.assistant({ text: "default answer" });
@@ -315,7 +316,7 @@ test("调用方放弃：通知 pi abort，会话等 pi 收尾后再接新请求"
 	]);
 	const controller = new AbortController();
 	const pending = bridge.handle({ model: MODEL, messages: [{ role: "user", content: "hi" }], stream: true }, { signal: controller.signal });
-	await new Promise((resolve) => setTimeout(resolve, 20));
+	await started.promise;
 	controller.abort();
 	assert.equal((await pending).status, 499);
 	assert.equal(spawned[0].rpc.abortCount, 1);

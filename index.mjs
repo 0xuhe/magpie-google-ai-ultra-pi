@@ -33,6 +33,8 @@ function readOptions(raw) {
 		idleMinutes: count(options.idleMinutes, 15),
 		emitReasoning: options.emitReasoning !== false,
 		debug: options.debug === true,
+		metrics: options.metrics === true,
+		hydrogen1024Override: options.hydrogen1024Override,
 	};
 }
 
@@ -100,8 +102,10 @@ export async function server(input, rawOptions) {
 		launch: install,
 		authStatus: status,
 		log,
+		metrics: options.metrics ? (record) => process.stderr.write(`[google-ai-ultra] metrics ${JSON.stringify(record)}\n`) : undefined,
 		limits: { maxSessions: options.maxSessions, idleMs: options.idleMinutes * 60_000 },
 		emitReasoning: options.emitReasoning,
+		hydrogen1024Override: options.hydrogen1024Override,
 	});
 
 	const success = () => ({
@@ -206,7 +210,7 @@ export async function server(input, rawOptions) {
 				return {
 					plan,
 					user: "pi",
-					windows: [{ name: "本次运行", display: `${bridge.stats.requests} 次请求 · ${tokens} tokens`, aside: true }],
+					windows: [{ name: "本次运行", display: `${bridge.stats.requests} 次请求 · 新建 ${bridge.stats.started} · 复用 ${bridge.stats.reused} · 空回复截断 ${bridge.stats.exhausted} · ${tokens} tokens`, aside: true }],
 				};
 			},
 		},

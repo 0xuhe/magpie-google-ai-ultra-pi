@@ -95,7 +95,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		catch {
 			// 取不到就沿用上一轮的提示词。
 		}
-		if (run?.activeTools?.length) {
+		if (run?.activeTools) {
 			const key = run.activeTools.join("\u0000");
 			if (key !== activeKey) {
 				activate(run.activeTools);
@@ -106,7 +106,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		return { systemPrompt: systemPrompt || "You are a helpful assistant." };
 	});
 
-	// 每次请求的生成参数由桥接服务保存，只套用到该请求的第一次模型调用上。
+	// 每次模型调用都获取当前请求参数，重试时保持上限，工具结果续写时读取新预算。
 	pi.on("before_provider_request", async (event) => {
 		let res: Response;
 		try {

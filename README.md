@@ -25,26 +25,52 @@ magpie provider test google-ai-ultra
 3. 浏览器会停在一个打不开的 `127.0.0.1` 页面（正常）：复制地址栏里的完整链接，粘回终端并回车
 4. 在 magpie 里点该提供方的「登录」，它检测到 Pi 已登录后自动完成
 
-- 服务器要能访问 Google：国内服务器给 magpie 宿主设 `HTTPS_PROXY`，或 `magpie plugin options google-ai-ultra '{"proxy":"http://127.0.0.1:7890"}'`
+- 服务器要能访问 Google。如有需要，可给 magpie 宿主设置 `HTTPS_PROXY`，或在插件选项中设置 `proxy`。
 - 令牌续期全自动；7 天到期后请求返回 401，重做第 1~4 步
-- 第 3 步是读 Pi 源码（pi-ai `callback-server.js` 的手动输入分支）确认的，未在真实远端实测
+- 回调链接包含一次性授权码，请只粘贴到当前 Pi 登录终端。
 
 ## 怎么工作
 
 一个会话 = 一个 `pi --mode rpc` 子进程（不加载用户扩展、技能、MCP、上下文文件，不保存会话）。插件给 pi 一份桥接扩展 `pi-bridge-extension.ts`，它用调用方的系统提示词整体替换 Pi 的默认提示词、把调用方的工具原样注册成 Pi 的自定义工具；工具执行时经 `127.0.0.1` 上的回环服务交回调用方。
 
-- 同一对话的后续请求续在同一会话上（按「已喂历史是调用方历史的开头」匹配）；调用方改写了历史、工具范围扩大或换了模型时另起会话，并把历史渲染成文字重新喂入。
+- 同一模型按历史前缀续写，比较用户消息、图片内容、工具调用及结果 ID。同前缀优先选择回复正文也匹配的分支。工具定义改变或扩大、模型切换、历史不匹配时会新建进程，旧历史以文本形式传入。
+- 如果请求带有 `user`、`session_id` 或 `conversation_id`，这些值也必须匹配。它们由调用方提供，不能用作身份验证。此插件面向单用户环境，多个不互信的用户请分开运行。
 - 失败映射：登录失效 → 401 并标记需要重新登录；每分钟限速 → 429（带 `Retry-After`）；额度用尽 → 429；模型不在计划内 → 404；资格不符 → 402。Pi 自己的重试只在调用方还没收到内容时放行。
-- 空闲会话 15 分钟后关闭；同时最多 8 个会话（忙时最多 16 个，超出淘汰最久未用的）。
+- 空闲会话默认保留 15 分钟。超过 8 个时优先回收最久未使用的空闲进程，正在启动、生成或等工具返回的会话不参与容量淘汰。16 个位置都被占用时，新会话返回 503 和 `Retry-After`。
 
-## 选项（`magpie plugin options google-ai-ultra '<json>'`）
+## 输出预算与延迟统计
+
+- 模型目录的输出上限为 65536。插件依次读取网关请求中的 `max_tokens`、`max_completion_tokens`、`max_output_tokens`，采用第一个有效数字。未指定时沿用 Pi 默认设置。默认保留请求上限，预算耗尽后插件不会自动重发。
+- 生效上限为 1 至 4096 个 token 时，插件暂存推理，收到首段非空正文或确认工具调用后再开流。这样可能晚一些看到推理。未指定 `reasoning_effort` 时请求最低可用推理档。无上限的下一轮恢复 Pi 启动时的档位。
+- 已有正文时保留 `finish_reason: length`。截断时仍无正文和工具调用，返回 `output_budget_exhausted`。尚未开流且指定了上限时为 HTTP 400，已开流时通过 SSE 错误帧返回。可提高上限或降低推理档位。
+- 用量卡片显示当前宿主进程的新建、复用和空回复截断次数。设置 `metrics` 为 `true` 后，每轮结束输出一条 `metrics` JSON 日志，不包含提示词、回复、工具参数、账号或令牌。
+- `acquireMs` 和 `feedMs` 分别表示选择或启动进程、等待上轮结束与提交本轮输入的耗时。`firstDeltaMs`、`firstTextMs`、`streamOpenMs` 和 `totalMs` 均从桥接开始处理请求计时，依次表示首次文本或推理增量、首次非空正文、向网关开流、整轮完成。没有相应事件时省略该字段。网关排队和客户端网络耗时不在统计内。
+- `maxTokensField` 和 `maxTokens` 记录插件收到的字段名与原值，`effectiveMaxTokens` 记录桥接传入 Pi 的上限。网关转换前的客户端参数不可见。`reuseMiss` 记录新建进程的原因，例如 `history` 表示历史前缀不符，`assistant` 表示回复结构不符，`tool_id` 表示工具结果 ID 不匹配，`tools` 表示工具定义改变，`no_new_input` 表示没有新消息。
+
+### 诊断会话未复用的原因
+
+启用 `metrics` 后，先看 `mode`。`continue` 表示成功续写，`bootstrap` 表示新建进程。`incomingToolCalls` 和 `incomingToolResults` 统计整段请求历史中的原生工具调用和结果，`lastRole` 是最后一条归一化消息的角色。
+
+- 若有多个同模型、同范围且空闲的候选，诊断优先选择历史前缀匹配条数最多的候选，打平时比较匹配阶段和最近使用时间。候选可能属于另一段对话。诊断排序不改变实际续写规则。
+- `matchedMessages` 是从首条开始连续匹配的消息数，`historyBase` 是候选历史去掉末尾助手回复后的条数。例如前者为 4、后者为 9 且 `reuseMiss` 为 `history` 时，从第 5 条起比较失败。`expectedRole` 和 `incomingRole` 表示该位置的角色，`end` 表示已经没有消息。
+- `historyDifference` 区分历史变短（`shorter`）、角色变化（`role`）、用户文本（`user_text`）、图片（`image`）、工具调用数量、ID、名称、参数（`call_count`、`call_id`、`call_name`、`call_arguments`）和工具结果 ID（`tool_id`）。首个差异不足以判断是哪一层改写了历史。
+- `pendingToolCalls` 是该候选等待的工具调用数，`pendingResultMatches` 是整段历史结果中能对应到这些调用的不同 ID 数。历史前缀通过但续写失败时，`echoedAssistant` 表示是否带回了结构匹配的助手回复。普通用户文本不会被当成工具结果，ID 命中也不会跳过历史校验。
+
+上述诊断只输出固定分类、布尔值和计数，不输出消息指纹、工具名、参数或 ID。
+
+## 选项
+
+目录安装时用 `magpie plugin options <插件安装路径> '<json>'` 设置。请在 JSON 中保留现有的 `node` 等配置。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `piDir` | `~/.pi/agent`（或 `PI_CODING_AGENT_DIR`） | Pi 的配置目录，用来找 CLI 与登录 |
 | `node` | PATH 里的 `node` | 运行 pi 的 Node 可执行文件 |
+| `piCli` | 自动查找 | 可指定 npm 安装的 Pi 包目录或包内入口文件 |
+| `metrics` | `false` | 将每轮的分段耗时、会话复用模式、输出量和结果写入 stderr |
+| `hydrogen1024Override` | 关闭 | 仅对 Hydrogen 单条用户消息且原上限恰为 1024 时生效，系统消息不计入条数。可设为 1025 至 65536 的整数，例如 `4096`。这会覆盖请求上限，单次调用可能消耗更多额度。 |
 | `proxy` | 继承环境变量 | 给 pi 子进程的代理，如 `http://127.0.0.1:7890` |
-| `maxSessions` | `8` | 同时保留的会话数上限 |
+| `maxSessions` | `8` | 开始回收空闲会话的阈值，硬上限为 16 |
 | `idleMinutes` | `15` | 空闲多久关闭会话 |
 | `emitReasoning` | `true` | 是否把思考内容作为 `reasoning_content` 回给调用方 |
 | `debug` | `false` | 把桥接日志写到 stderr（magpie 记为 `plugin:` 行） |
