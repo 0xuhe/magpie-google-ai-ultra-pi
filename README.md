@@ -8,26 +8,25 @@
 
 ```sh
 magpie plugin add <本目录>
-magpie plugin login google-ai-ultra      # 沿用 Pi 已有的登录；没登录时会开一个终端跑 pi auth login
+magpie plugin login google-ai-ultra      # 或在 magpie 界面里点登录
 magpie provider test google-ai-ultra
 ```
 
 - 模型：`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-3.5-flash-lite`（上下文 1048576，输出 65536）。思考等级跟随请求的 reasoning effort。
-- 登录：`pi auth login google-ai-ultra`（需要交互式终端，Google 每 7 天要求重新登录一次）。在 magpie 里点登录会沿用 Pi 的登录，没登录时弹一个终端跑这条命令并自动检测完成。
+- 登录：在 magpie 里直接完成 Google 授权，见[登录](#登录)。Google 每 7 天要求重新登录一次。
 - 协议：只提供 Chat Completions（`@ai-sdk/openai-compatible`），流式与非流式都支持；工具调用、并行工具调用、`reasoning_content`、usage 都有。`max_tokens`、`temperature`、`top_p` 会转成 Google 的生成参数；`tool_choice`、`n > 1` 不支持。
 
-## 远端 / 无桌面服务器
+## 登录
 
-登录那一步需要人操作（约 2 分钟，每周一次），其余全自动：服务器上不需要浏览器，也不需要端口转发。
+1. 在 magpie 的「供应商」里点 Google AI Ultra；已经添加过的，打开它点「重新登录」
+2. 在打开的 Google 页面用持有 Ultra 的账号授权
+3. 浏览器和 magpie 在同一台机器时，到这里就自动完成。magpie 在服务器或 Docker 里时，浏览器会停在一个打不开的 `127.0.0.1` 页面（正常），把地址栏里的完整地址粘贴到登录框的「回调 URL」，点「完成登录」
 
-1. SSH 进服务器，执行 `pi auth login google-ai-ultra --no-browser`
-2. 把终端打印的链接复制到自己电脑的浏览器打开，用持有 Ultra 的账号授权
-3. 浏览器会停在一个打不开的 `127.0.0.1` 页面（正常）：复制地址栏里的完整链接，粘回终端并回车
-4. 在 magpie 里点该提供方的「登录」，它检测到 Pi 已登录后自动完成
-
-- 服务器要能访问 Google。如有需要，可给 magpie 宿主设置 `HTTPS_PROXY`，或在插件选项中设置 `proxy`。
-- 令牌续期全自动；7 天到期后请求返回 401，重做第 1~4 步
-- 回调链接包含一次性授权码，请只粘贴到当前 Pi 登录终端。
+- 登录由真实的 Pi 完成：插件在后台的伪终端里运行 `pi auth login google-ai-ultra --no-browser`，把它给出的授权链接交给 magpie。授权码直接送到 Pi 的本机回调端口，换令牌和保存凭据都在 Pi 进程里。
+- 每次点登录都会重新走 Google 授权，可以提前续期或换账号。完成前取消或失败，原来的登录不受影响。一次登录最多等 10 分钟。
+- 回调地址包含一次性授权码，只粘贴到当前的登录框。
+- 伪终端需要 Bun，magpie 的插件宿主自带。宿主开不了伪终端时，在那台机器的终端执行 `pi auth login google-ai-ultra --no-browser`，再到 magpie 里点登录，会沿用 Pi 的登录。
+- magpie 所在的机器要能访问 Google。如有需要，可给 magpie 宿主设置 `HTTPS_PROXY`，或在插件选项中设置 `proxy`。
 
 ## 怎么工作
 
@@ -97,4 +96,4 @@ magpie provider test google-ai-ultra
 node --test          # 或 magpie 自带的 bun test
 ```
 
-`lib/bridge.mjs` 是主体（会话、工具转发、错误映射），`lib/chat.mjs` 负责 Chat Completions 的归一化与编码，`lib/pi-process.mjs` 负责找到并启动真实 pi，`lib/quota.mjs` 负责额度查询与解析，`pi-bridge-extension.ts` 和 `pi-quota-extension.ts` 是加载进 pi 的两个扩展。
+`lib/bridge.mjs` 是主体（会话、工具转发、错误映射），`lib/chat.mjs` 负责 Chat Completions 的归一化与编码，`lib/pi-process.mjs` 负责找到并启动真实 pi，`lib/pi-login.mjs` 负责在 magpie 里登录，`lib/quota.mjs` 负责额度查询与解析，`pi-bridge-extension.ts` 和 `pi-quota-extension.ts` 是加载进 pi 的两个扩展。

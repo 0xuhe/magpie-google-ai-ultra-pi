@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { PROVIDER, bridgeArgs, bridgeEnv, bridgeCwd, defaultPiDir, findNode, findOnPath, loginCommandHint, openLoginTerminal, resolvePiCli, resolvePiPackage } from "../lib/pi-process.mjs";
+import { PROVIDER, bridgeArgs, bridgeEnv, bridgeCwd, defaultPiDir, findNode, findOnPath, resolvePiCli, resolvePiPackage } from "../lib/pi-process.mjs";
 import { PiRpc } from "../lib/pi-rpc.mjs";
 import { server } from "../index.mjs";
 
@@ -84,7 +84,6 @@ test("bridgeArgs / bridgeEnv / 其它辅助：隔离的参数与环境", () => {
 	// 显式给了 piDir 时，桥接会话与 pi auth check 用同一个配置目录（登录凭据在那里）
 	assert.equal(bridgeEnv({ relayUrl: "http://127.0.0.1:1234", token: "t", sessionId: "s", piDir: "/config/pi", parent: { PATH: "x" } }).PI_CODING_AGENT_DIR, "/config/pi");
 	assert.ok(fs.statSync(bridgeCwd()).isDirectory());
-	assert.match(loginCommandHint({ cliPath: "cli.js" }), new RegExp(`^pi auth login ${PROVIDER}`));
 });
 
 test("PiRpc：按 LF 分帧、按 id 对应响应、失败命令拒绝、退出时结束全部等待", async () => {
@@ -169,17 +168,12 @@ test("插件入口：config 声明提供方与四个模型；只服务 chat/comp
 	assert.match(usage.windows[0].display, /0 次请求/);
 });
 
-test("openLoginTerminal：没有图形会话（SSH 进的服务器）或找不到终端模拟器时返回 false，不谎报已开窗", (t) => {
+test("findOnPath：按顺序找 PATH 里的可执行文件，找不到返回 null", (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ultra-path-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	fs.writeFileSync(path.join(dir, "xterm"), "");
-	// findOnPath 按宿主平台的 PATH 分隔符查找
-	assert.equal(findOnPath("xterm", { env: { PATH: `${dir}${path.delimiter}${dir}` } }), path.join(dir, "xterm"));
-	assert.equal(findOnPath("konsole", { env: { PATH: dir } }), null);
-	// SSH 进来的 Linux 服务器：没有 DISPLAY / WAYLAND_DISPLAY，PATH 里即使有 xterm 也开不了窗
-	assert.equal(openLoginTerminal({ platform: "linux", env: { PATH: "/usr/bin" }, node: "node", cliPath: "cli.js" }), false);
-	// 有桌面，但 PATH 里没有任何终端模拟器
-	assert.equal(openLoginTerminal({ platform: "linux", env: { PATH: "/nonexistent-dir", DISPLAY: ":0" }, node: "node", cliPath: "cli.js" }), false);
+	fs.writeFileSync(path.join(dir, "node-x"), "");
+	assert.equal(findOnPath("node-x", { env: { PATH: `${dir}${path.delimiter}${dir}` } }), path.join(dir, "node-x"));
+	assert.equal(findOnPath("missing", { env: { PATH: dir } }), null);
 });
 
 test("本机真实 pi：能解析出 CLI，且 node 可用（否则跳过）", { skip: !fs.existsSync(path.join(defaultPiDir(), "install", "current-version")) }, () => {

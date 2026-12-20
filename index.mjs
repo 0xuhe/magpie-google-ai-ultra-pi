@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 import { Bridge } from "./lib/bridge.mjs";
 import { errorResponse } from "./lib/errors.mjs";
 import { PROVIDER, PROVIDER_NAME, magpieModels } from "./lib/models.mjs";
-import { bridgeCwd, defaultPiDir, findNode, openLoginTerminal, piAuthStatus, resolvePiCli } from "./lib/pi-process.mjs";
+import { startPiLogin } from "./lib/pi-login.mjs";
+import { bridgeCwd, defaultPiDir, findNode, piAuthStatus, resolvePiCli } from "./lib/pi-process.mjs";
 import { QuotaReader, queryPiQuota, quotaWindows } from "./lib/quota.mjs";
 import { RelayServer } from "./lib/relay-server.mjs";
 
@@ -19,7 +20,10 @@ const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 /** 占位地址：请求从不发往这里，全部由 loader 的 fetch 交给桥接。 */
 const BASE_URL = `https://${PROVIDER}.via-pi.invalid/v1`;
 const STATUS_CACHE_MS = 60_000;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const LOGIN_NOTE = [
+	"用持有 Google AI Ultra 的账号授权，登录由 Pi 完成。",
+	"Google 会记录并可能审阅这个计划的提示词和回复（Unpaid Services 条款：https://ai.google.dev/gemini-api/terms#unpaid-services）。",
+].join("\n");
 
 function readOptions(raw) {
 	const source = typeof raw === "string" ? safeJson(raw) : raw;
@@ -114,6 +118,7 @@ export async function server(input, rawOptions) {
 
 	const quota = options.quota ? new QuotaReader({ query: () => queryPiQuota({ launch: install }), log }) : null;
 
+	// magpie 只需要一条「已登录」的记录；真正的凭据在 pi 自己的 auth.json 里。
 	const success = () => {
 		quota?.clear();
 		return {
@@ -125,6 +130,46 @@ export async function server(input, rawOptions) {
 			metadata: { via: "pi" },
 		};
 	};
+
+	const freshStatus = () => {
+		statusAt = 0;
+		return status();
+	};
+
+	// 同一时间只留一次登录：重新点登录时，上一次还在等浏览器的 pi 进程先结束。
+	let login = null;
+
+	// 点登录就走 Google 授权，pi 已登录时也一样，方便提前续期或换账号；完成前原来的登录不受影响。
+	async function authorize(_inputs, { signal } = {}) {
+		login?.cancel();
+		login = null;
+		let run;
+		try {
+			run = await startPiLogin(install());
+		}
+		catch (error) {
+			// 开不了伪终端：在终端里登录过的可以直接沿用，没有就给出手动命令
+			if ((await freshStatus()).status === "ready") return { instructions: "Pi 已登录 Google AI Ultra，直接沿用。", method: "auto", callback: async () => success() };
+			return { type: "failed", error: `Pi 登录没能启动：${error?.message ?? error}。可以在运行 magpie 的机器上执行 pi auth login ${PROVIDER} --no-browser，完成后再点一次登录。` };
+		}
+		login = run;
+		if (signal?.aborted) run.cancel();
+		return {
+			url: run.url,
+			instructions: LOGIN_NOTE,
+			method: "auto",
+			async callback(_code, { signal: waiting } = {}) {
+				if (waiting?.aborted) run.cancel();
+				waiting?.addEventListener("abort", run.cancel, { once: true });
+				const result = await run.done;
+				waiting?.removeEventListener("abort", run.cancel);
+				if (login === run) login = null;
+				if (!result.ok) return { type: "failed", error: /^fetch failed/.test(result.error) ? "Pi 连不上 Google，授权码没能换成登录。请检查这台机器的网络，或在插件选项里设置 proxy。" : result.error };
+				const checked = await freshStatus();
+				return checked.status === "ready" ? success() : { type: "failed", error: `Pi 保存了登录，但检查没有通过（pi auth check: ${checked.status}）。请再登录一次。` };
+			},
+		};
+	}
 
 	return {
 		config: async (cfg) => {
@@ -143,49 +188,7 @@ export async function server(input, rawOptions) {
 				{
 					type: "oauth",
 					label: "Sign in with Google AI Ultra (through Pi)",
-					// magpie 只从 callback() 接受登录成功（authorize 返回后由它调用）；这里第一次检测到 pi 已登录就直接成功。
-					async authorize(inputs, { signal } = {}) {
-						const first = await status();
-						// 登录由真实 pi 完成（pi auth login 需要交互式终端）：有桌面就开一个终端窗口跑它；
-						// 没有（SSH 进来的服务器）就给出手动步骤：pi 支持把浏览器跳转后的完整链接粘回终端，服务器上不需要浏览器和端口转发。
-						let opened = false;
-						if (first.status !== "ready") {
-							try {
-								const { node, cliPath, launcherPath } = install();
-								opened = openLoginTerminal({ node, launcherPath, cliPath });
-							}
-							catch {}
-						}
-						const lines = ["登录由真实的 Pi 完成。"];
-						if (first.status === "ready") lines[0] = "Pi 已登录 Google AI Ultra，直接沿用它的登录。";
-						else {
-							lines.push(opened
-								? "已为你打开一个终端窗口运行 pi auth login google-ai-ultra；没有弹出来，就自己开一个终端执行它。"
-								: "在运行 magpie 的那台机器的终端里执行（远端服务器就是 SSH 终端）：\n  pi auth login google-ai-ultra --no-browser");
-							lines.push("把终端打印的链接复制到你自己电脑的浏览器打开，用持有 Google AI Ultra 的账号授权。");
-							if (!opened) lines.push("浏览器最后会停在一个打不开的 127.0.0.1 页面，这是正常的：把地址栏里的完整链接复制，粘回终端并回车。");
-							lines.push("完成后这里会自动检测（约 9 分钟内）。");
-						}
-						return {
-							opened,
-							instructions: lines.join("\n"),
-							method: "auto",
-							async callback(code, { signal: callbackSignal } = {}) {
-								if (first.status === "ready") return success();
-								const deadline = Date.now() + 9 * 60_000;
-								while (Date.now() < deadline) {
-									if (callbackSignal?.aborted || signal?.aborted) break;
-									await sleep(3000);
-									statusAt = 0;
-									if ((await status()).status === "ready") return success();
-								}
-								return {
-									type: "failed",
-									error: "Pi 仍未登录 Google AI Ultra。确认终端里的 pi auth login google-ai-ultra 已显示 connected，再在这里点一次登录。",
-								};
-							},
-						};
-					},
+					authorize,
 				},
 			],
 			// pi 只有一份 Google 登录：再登录就是替换它。
@@ -210,7 +213,7 @@ export async function server(input, rawOptions) {
 				if (current.status !== "ready") {
 					return {
 						plan,
-						error: `Pi 未登录 Google AI Ultra（pi auth check: ${current.status}）。在终端运行 pi auth login google-ai-ultra，或在这里重新登录。`,
+						error: `Pi 未登录 Google AI Ultra（pi auth check: ${current.status}）。请重新登录。`,
 						windows: [],
 						signIn: "expired",
 					};

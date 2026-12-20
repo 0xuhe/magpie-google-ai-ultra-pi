@@ -1,6 +1,6 @@
 {
   "name": "magpie-google-ai-ultra-pi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Google AI Ultra plan for magpie and OpenCode through the real Pi CLI: sign-in, renewal and every model request are Pi's own; tool calls are relayed to the agent that asked",
   "type": "module",
   "main": "./index.mjs",
