@@ -1,8 +1,9 @@
 /**
  * magpie / OpenCode 提供方插件：Google AI Ultra 计划，经本机真实的 Pi CLI。
  *
- * 登录、令牌续期和每一次模型请求都由真实 pi 完成（pi auth login / pi --mode rpc）；本插件不保存、不读取
+ * 登录、令牌续期和每一次模型请求都由真实 pi 完成（pi auth login / pi --mode rpc）；插件进程不保存、不读取
  * pi 的凭据。pi 要调工具时，经回环转发交给发起请求的 agent 执行，pi 的工具循环原生续写。
+ * 剩余额度由加载进 pi 的 pi-quota-extension.ts 查询，令牌不离开 pi 进程（选项 quota: false 可关闭）。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { Bridge } from "./lib/bridge.mjs";
 import { errorResponse } from "./lib/errors.mjs";
 import { PROVIDER, PROVIDER_NAME, magpieModels } from "./lib/models.mjs";
 import { bridgeCwd, defaultPiDir, findNode, openLoginTerminal, piAuthStatus, resolvePiCli } from "./lib/pi-process.mjs";
+import { QuotaReader, queryPiQuota, quotaWindows } from "./lib/quota.mjs";
 import { RelayServer } from "./lib/relay-server.mjs";
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +36,7 @@ function readOptions(raw) {
 		emitReasoning: options.emitReasoning !== false,
 		debug: options.debug === true,
 		metrics: options.metrics === true,
+		quota: options.quota !== false,
 		hydrogen1024Override: options.hydrogen1024Override,
 	};
 }
@@ -65,6 +68,7 @@ function installResolver(options) {
 			piDir,
 			launcherPath: fs.existsSync(launcherPath) ? launcherPath : null,
 			extensionPath: path.join(PLUGIN_DIR, "pi-bridge-extension.ts"),
+			quotaExtensionPath: path.join(PLUGIN_DIR, "pi-quota-extension.ts"),
 			cwd: bridgeCwd(),
 			proxy: options.proxy,
 		};
@@ -108,14 +112,19 @@ export async function server(input, rawOptions) {
 		hydrogen1024Override: options.hydrogen1024Override,
 	});
 
-	const success = () => ({
-		type: "success",
-		refresh: "pi-managed",
-		access: "pi",
-		expires: Date.now() + 365 * 24 * 60 * 60 * 1000,
-		accountId: "pi",
-		metadata: { via: "pi" },
-	});
+	const quota = options.quota ? new QuotaReader({ query: () => queryPiQuota({ launch: install }), log }) : null;
+
+	const success = () => {
+		quota?.clear();
+		return {
+			type: "success",
+			refresh: "pi-managed",
+			access: "pi",
+			expires: Date.now() + 365 * 24 * 60 * 60 * 1000,
+			accountId: "pi",
+			metadata: { via: "pi" },
+		};
+	};
 
 	return {
 		config: async (cfg) => {
@@ -147,7 +156,7 @@ export async function server(input, rawOptions) {
 							}
 							catch {}
 						}
-						const lines = ["登录由真实的 Pi 完成：Google 只看到 Pi 自己的登录与请求。"];
+						const lines = ["登录由真实的 Pi 完成。"];
 						if (first.status === "ready") lines[0] = "Pi 已登录 Google AI Ultra，直接沿用它的登录。";
 						else {
 							lines.push(opened
@@ -194,8 +203,8 @@ export async function server(input, rawOptions) {
 					},
 				}
 			},
-			// 订阅额度没有查询接口：只报 pi 的登录状态，以及本次运行经桥接用掉的 token（仅供查看，不参与路由）。
-			async usage() {
+			// 月额度由 pi 里的扩展查询；本次运行经桥接用掉的 token 仅供查看，不参与路由。
+			async usage(_getAuth, _provider, { asked } = {}) {
 				const plan = "Google AI Ultra · via Pi";
 				const current = await status();
 				if (current.status !== "ready") {
@@ -210,7 +219,7 @@ export async function server(input, rawOptions) {
 				return {
 					plan,
 					user: "pi",
-					windows: [{ name: "本次运行", display: `${bridge.stats.requests} 次请求 · 新建 ${bridge.stats.started} · 复用 ${bridge.stats.reused} · 空回复截断 ${bridge.stats.exhausted} · ${tokens} tokens`, aside: true }],
+					windows: [...(quota ? quotaWindows(await quota.read({ asked })) : []), { name: "本次运行", display: `${bridge.stats.requests} 次请求 · 新建 ${bridge.stats.started} · 复用 ${bridge.stats.reused} · 空回复截断 ${bridge.stats.exhausted} · ${tokens} tokens`, aside: true }],
 				};
 			},
 		},

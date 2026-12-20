@@ -1,6 +1,6 @@
 # magpie-google-ai-ultra-pi
 
-把 Google AI Ultra 计划的四个 Gemini 模型接进 [magpie](https://github.com/yetone/magpie)（或 OpenCode），**全部经本机真实的 Pi CLI**：登录、令牌续期和每一次模型请求都由 `pi` 自己完成，Google 只看到真实 Pi 的流量。本插件不保存、不读取 Pi 的凭据，也不带任何 OAuth 客户端。
+把 Google AI Ultra 计划的四个 Gemini 模型接进 [magpie](https://github.com/yetone/magpie)（或 OpenCode），**全部经本机真实的 Pi CLI**：登录、令牌续期和每一次模型请求都由 `pi` 自己完成。插件进程不保存、不读取 Pi 的凭据，也不带任何 OAuth 客户端。唯一由插件代码发给 Google 的请求是[剩余额度查询](#剩余额度)，它在 Pi 进程内进行，可以关闭。
 
 调用方 agent（Claude Code、Codex、OpenCode、Pi……）像用别的提供方一样用 `google-ai-ultra/<模型>`；模型要调工具时，插件把调用经回环 HTTP 转回发起请求的 agent 执行，结果回来后 Pi 的工具循环原生续写（thought signature 留在 Pi 的上下文里）。
 
@@ -38,6 +38,21 @@ magpie provider test google-ai-ultra
 - 失败映射：登录失效 → 401 并标记需要重新登录；每分钟限速 → 429（带 `Retry-After`）；额度用尽 → 429；模型不在计划内 → 404；资格不符 → 402。Pi 自己的重试只在调用方还没收到内容时放行。
 - 空闲会话默认保留 15 分钟。超过 8 个时优先回收最久未使用的空闲进程，正在启动、生成或等工具返回的会话不参与容量淘汰。16 个位置都被占用时，新会话返回 503 和 `Retry-After`。
 
+## 剩余额度
+
+用量卡片和 `magpie quota` 会显示 Google AI Ultra 的月额度：
+
+| 行 | 内容 |
+|---|---|
+| 月额度 | 已用百分比和重置时间。到 100% 时 magpie 不再把请求发给这个账号 |
+| 剩余额度 | 剩余百分比。查询失败时显示「暂时读不到」，不影响聊天请求 |
+| 已用占比 | 已用掉的部分里各模型占多少，不是各自的剩余额度 |
+
+- 额度池由 Google 定义，七款试点应用和全部模型共用，所以在别处的用量也会算进来。Google 只给百分比，不给 token 数。
+- 每次查询启动一个短命的 `pi`，只加载 `pi-quota-extension.ts`。它向 Pi 要登录信息，请求一次 `GET v1alpha:getUsagePerUserQuota`，再把返回的额度交给插件，令牌不离开 Pi 进程。
+- 成功结果缓存 2 分钟，手动刷新可跳过缓存，失败后 10 秒可重试。
+- 这个接口没有写进 Google 的公开文档，可能变动。不想让插件发这个请求，就把选项 `quota` 设为 `false`。
+
 ## 输出预算与延迟统计
 
 - 模型目录的输出上限为 65536。插件依次读取网关请求中的 `max_tokens`、`max_completion_tokens`、`max_output_tokens`，采用第一个有效数字。未指定时沿用 Pi 默认设置。默认保留请求上限，预算耗尽后插件不会自动重发。
@@ -73,6 +88,7 @@ magpie provider test google-ai-ultra
 | `maxSessions` | `8` | 开始回收空闲会话的阈值，硬上限为 16 |
 | `idleMinutes` | `15` | 空闲多久关闭会话 |
 | `emitReasoning` | `true` | 是否把思考内容作为 `reasoning_content` 回给调用方 |
+| `quota` | `true` | 查询并显示剩余月额度 |
 | `debug` | `false` | 把桥接日志写到 stderr（magpie 记为 `plugin:` 行） |
 
 ## 开发
@@ -81,4 +97,4 @@ magpie provider test google-ai-ultra
 node --test          # 或 magpie 自带的 bun test
 ```
 
-`lib/bridge.mjs` 是主体（会话、工具转发、错误映射），`lib/chat.mjs` 负责 Chat Completions 的归一化与编码，`lib/pi-process.mjs` 负责找到并启动真实 pi，`pi-bridge-extension.ts` 是加载进 pi 的桥接扩展。
+`lib/bridge.mjs` 是主体（会话、工具转发、错误映射），`lib/chat.mjs` 负责 Chat Completions 的归一化与编码，`lib/pi-process.mjs` 负责找到并启动真实 pi，`lib/quota.mjs` 负责额度查询与解析，`pi-bridge-extension.ts` 和 `pi-quota-extension.ts` 是加载进 pi 的两个扩展。

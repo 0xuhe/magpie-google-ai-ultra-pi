@@ -143,7 +143,7 @@ function fakePiInstall() {
 test("插件入口：config 声明提供方与四个模型；只服务 chat/completions；usage 读 pi 的登录状态", async (t) => {
 	const piDir = fakePiInstall();
 	t.after(() => fs.rmSync(piDir, { recursive: true, force: true }));
-	const hooks = await server({}, { piDir, node: process.execPath, debug: false });
+	const hooks = await server({}, { piDir, node: process.execPath, debug: false, quota: false });
 	assert.equal(typeof hooks.config, "function");
 	assert.equal(hooks.auth.provider, PROVIDER);
 	assert.equal(hooks.auth.methods[0].type, "oauth");
