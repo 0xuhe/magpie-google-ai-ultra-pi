@@ -10,7 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Bridge } from "./lib/bridge.mjs";
 import { errorResponse } from "./lib/errors.mjs";
-import { PROVIDER, PROVIDER_NAME, magpieModels } from "./lib/models.mjs";
+import { PROVIDER, PROVIDER_NAME, createModelCatalog, magpieModels } from "./lib/models.mjs";
 import { startPiLogin } from "./lib/pi-login.mjs";
 import { bridgeCwd, defaultPiDir, findNode, piAuthStatus, resolvePiCli } from "./lib/pi-process.mjs";
 import { QuotaReader, queryPiQuota, quotaWindows } from "./lib/quota.mjs";
@@ -86,6 +86,17 @@ export async function server(input, rawOptions) {
 		if (options.debug) process.stderr.write(`[google-ai-ultra] ${line}\n`);
 	};
 	const install = installResolver(options);
+	const catalog = createModelCatalog({
+		piDir: options.piDir ?? defaultPiDir(),
+		resolveCliPath: () => {
+			try {
+				return install().cliPath;
+			}
+			catch {
+				return undefined;
+			}
+		},
+	});
 	const relay = new RelayServer({ log });
 	let statusAt = 0;
 	let statusLast = null;
@@ -109,6 +120,7 @@ export async function server(input, rawOptions) {
 		relay,
 		launch: install,
 		authStatus: status,
+		getModels: () => catalog.get(),
 		log,
 		metrics: options.metrics ? (record) => process.stderr.write(`[google-ai-ultra] metrics ${JSON.stringify(record)}\n`) : undefined,
 		limits: { maxSessions: options.maxSessions, idleMs: options.idleMinutes * 60_000 },
@@ -116,7 +128,16 @@ export async function server(input, rawOptions) {
 		hydrogen1024Override: options.hydrogen1024Override,
 	});
 
-	const quota = options.quota ? new QuotaReader({ query: () => queryPiQuota({ launch: install }), log }) : null;
+	const quota = options.quota
+		? new QuotaReader({
+			query: () => {
+				const models = catalog.get();
+				const modelId = Object.hasOwn(models, "gemini-3.5-flash-lite") ? "gemini-3.5-flash-lite" : Object.keys(models)[0] ?? "gemini-3.5-flash-lite";
+				return queryPiQuota({ launch: install, modelId });
+			},
+			log,
+		})
+		: null;
 
 	// magpie 只需要一条「已登录」的记录；真正的凭据在 pi 自己的 auth.json 里。
 	const success = () => {
@@ -178,7 +199,7 @@ export async function server(input, rawOptions) {
 				name: PROVIDER_NAME,
 				npm: "@ai-sdk/openai-compatible",
 				api: BASE_URL,
-				models: magpieModels(),
+				models: magpieModels(catalog.get()),
 			};
 		},
 
@@ -222,7 +243,7 @@ export async function server(input, rawOptions) {
 				return {
 					plan,
 					user: "pi",
-					windows: [...(quota ? quotaWindows(await quota.read({ asked })) : []), { name: "本次运行", display: `${bridge.stats.requests} 次请求 · 新建 ${bridge.stats.started} · 复用 ${bridge.stats.reused} · 空回复截断 ${bridge.stats.exhausted} · ${tokens} tokens`, aside: true }],
+					windows: [...(quota ? quotaWindows(await quota.read({ asked }), catalog.get()) : []), { name: "本次运行", display: `${bridge.stats.requests} 次请求 · 新建 ${bridge.stats.started} · 复用 ${bridge.stats.reused} · 空回复截断 ${bridge.stats.exhausted} · ${tokens} tokens`, aside: true }],
 				};
 			},
 		},
@@ -230,7 +251,9 @@ export async function server(input, rawOptions) {
 		provider: {
 			id: PROVIDER,
 			async models(provider) {
-				return provider.models;
+				const latest = magpieModels(catalog.get());
+				if (provider && typeof provider === "object") provider.models = latest;
+				return latest;
 			},
 		},
 	};

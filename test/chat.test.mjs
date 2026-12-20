@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { ChatWriter, buildBootstrapPrompt, fedBase, fingerprint, normalizeRequest, readContent, startsWith, toChatUsage } from "../lib/chat.mjs";
-import { MODELS, effortToThinking, magpieModels } from "../lib/models.mjs";
+import { MODELS, createModelCatalog, effortToThinking, loadPiModels, magpieModels } from "../lib/models.mjs";
 import { errorResponse, mapPiError, mapProcessError } from "../lib/errors.mjs";
 
 test("normalizeRequest：system/developer 并入 system，工具与图片归一化，模型名去掉提供方前缀", () => {
@@ -137,8 +140,9 @@ test("思考等级、模型表与错误映射", () => {
 	assert.equal(effortToThinking(undefined, ["low"]), undefined);
 	assert.equal(effortToThinking("weird", ["low"]), undefined);
 	const models = magpieModels();
-	assert.deepEqual(Object.keys(models), ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
+	assert.deepEqual(Object.keys(models), ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-3.5-flash-lite"]);
 	assert.deepEqual(Object.keys(models["gemini-4-carbon"].variants), ["low", "medium", "high"]);
+	assert.deepEqual(Object.keys(models["gemini-helium"].variants), ["minimal", "low", "medium", "high", "xhigh"]);
 	assert.equal(models["gemini-4-neon"].limit.context, 1048576);
 
 	const signedOut = mapPiError("401 Token has been expired or revoked. Run /login to sign in again.");
@@ -154,4 +158,146 @@ test("思考等级、模型表与错误映射", () => {
 	assert.equal(mapProcessError("No API key found for google-ai-ultra").status, 401);
 	assert.equal(mapProcessError("pi exited (code 1)").status, 502);
 	assert.equal(errorResponse(418, "teapot").status, 418);
+});
+
+test("动态模型目录：读取 models-store.json、过滤非 chat 与他方模型、损坏时回退、文件变动时热更新", (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-models-store-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+	// 缺少 models-store.json 时回退到静态默认表
+	assert.deepEqual(Object.keys(loadPiModels({ piDir: dir })), Object.keys(MODELS));
+
+	// 损坏的 JSON 同样平滑回退
+	const storePath = path.join(dir, "models-store.json");
+	fs.writeFileSync(storePath, "{broken");
+	assert.deepEqual(Object.keys(loadPiModels({ piDir: dir })), Object.keys(MODELS));
+
+	// 正常解析 google-ai-ultra 的 chat 模型，忽略 image / 其他 provider
+	fs.writeFileSync(
+		storePath,
+		JSON.stringify({
+			"google-ai-ultra": {
+				models: [
+					{
+						id: "gemini-helium",
+						name: "Gemini Helium",
+						provider: "google-ai-ultra",
+						type: "chat",
+						reasoning: true,
+						thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+						input: ["text", "image"],
+						contextWindow: 1048576,
+						maxTokens: 65536,
+					},
+					{
+						id: "gemini-plain",
+						name: "Gemini Plain",
+						provider: "google-ai-ultra",
+						type: "chat",
+						reasoning: false,
+						input: ["text"],
+						contextWindow: 131072,
+						maxTokens: 8192,
+					},
+					{ id: "imagen-4", name: "Imagen", provider: "google-ai-ultra", type: "image" },
+					{ id: "other-model", name: "Other", provider: "openai", type: "chat" },
+				],
+				lastModified: 2000,
+			},
+		}),
+	);
+
+	const catalog = createModelCatalog({ piDir: dir });
+	const first = catalog.get();
+	assert.deepEqual(Object.keys(first), ["gemini-helium", "gemini-plain"]);
+	assert.deepEqual(first["gemini-helium"].thinking, ["minimal", "low", "medium", "high", "xhigh"]);
+	assert.equal(first["gemini-plain"].reasoning, false);
+	assert.deepEqual(first["gemini-plain"].thinking, []);
+	const shaped = magpieModels(first);
+	assert.equal(shaped["gemini-plain"].reasoning, false);
+	assert.deepEqual(shaped["gemini-plain"].variants, {});
+	assert.deepEqual(shaped["gemini-plain"].modalities.input, ["text"]);
+	assert.equal(shaped["gemini-plain"].limit.context, 131072);
+
+	// 修改 models-store.json 后缓存自动失效并加载新模型
+	fs.writeFileSync(
+		storePath,
+		JSON.stringify({
+			"google-ai-ultra": {
+				models: [
+					{ id: "gemini-helium", name: "Gemini Helium", provider: "google-ai-ultra", type: "chat", reasoning: true, thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null } },
+					{ id: "gemini-5-nova", name: "Gemini 5 Nova", provider: "google-ai-ultra", type: "chat", reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+				],
+				lastModified: 3000,
+			},
+		}),
+	);
+	const second = catalog.get();
+	assert.deepEqual(Object.keys(second), ["gemini-helium", "gemini-5-nova"]);
+	assert.deepEqual(second["gemini-5-nova"].thinking, ["low", "medium", "high", "xhigh", "max"]);
+});
+
+test("动态模型目录：合并 @earendil-works/pi-ai 内置目录与 models-store.json 时按时间戳取新", (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-builtin-merge-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const piDir = path.join(root, "agent");
+	const cliPath = path.join(root, "pkg", "dist", "cli.js");
+	const dataDir = path.join(root, "pkg", "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data");
+	fs.mkdirSync(piDir, { recursive: true });
+	fs.mkdirSync(path.dirname(cliPath), { recursive: true });
+	fs.mkdirSync(dataDir, { recursive: true });
+	fs.writeFileSync(cliPath, "");
+	fs.writeFileSync(path.join(dataDir, ".manifest.json"), JSON.stringify({ generatedAt: "2026-12-11T00:00:00.000Z" }));
+	fs.writeFileSync(
+		path.join(dataDir, "google-ai-ultra.json"),
+		JSON.stringify({
+			"google-interactions": {
+				"chat:gemini-4-neon": {
+					id: "gemini-4-neon",
+					name: "Gemini 4 Neon",
+					provider: "google-ai-ultra",
+					type: "chat",
+					reasoning: true,
+					thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+					input: ["text", "image"],
+					contextWindow: 1048576,
+					maxTokens: 65536,
+				},
+			},
+		}),
+	);
+
+	// 无 models-store.json 时直接使用内置目录
+	assert.deepEqual(Object.keys(loadPiModels({ piDir, cliPath })), ["gemini-4-neon"]);
+
+	// models-store.json 比内置目录旧时忽略旧缓存
+	const storePath = path.join(piDir, "models-store.json");
+	fs.writeFileSync(
+		storePath,
+		JSON.stringify({
+			"google-ai-ultra": {
+				models: [{ id: "gemini-old", name: "Old", provider: "google-ai-ultra", type: "chat", reasoning: true }],
+				lastModified: Date.parse("2026-12-10T00:00:00.000Z"),
+			},
+		}),
+	);
+	assert.deepEqual(Object.keys(loadPiModels({ piDir, cliPath })), ["gemini-4-neon"]);
+
+	// models-store.json 更新后与内置目录合并并覆盖同名条目
+	fs.writeFileSync(
+		storePath,
+		JSON.stringify({
+			"google-ai-ultra": {
+				models: [
+					{ id: "gemini-4-neon", name: "Gemini Neon", provider: "google-ai-ultra", type: "chat", reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null } },
+					{ id: "gemini-helium", name: "Gemini Helium", provider: "google-ai-ultra", type: "chat", reasoning: true, thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null } },
+				],
+				lastModified: Date.parse("2026-12-19T00:00:00.000Z"),
+			},
+		}),
+	);
+	const merged = loadPiModels({ piDir, cliPath });
+	assert.deepEqual(Object.keys(merged), ["gemini-4-neon", "gemini-helium"]);
+	assert.equal(merged["gemini-4-neon"].name, "Gemini Neon");
+	assert.deepEqual(merged["gemini-helium"].thinking, ["minimal", "low", "medium", "high", "xhigh"]);
 });

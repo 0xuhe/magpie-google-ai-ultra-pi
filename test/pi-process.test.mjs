@@ -139,7 +139,7 @@ function fakePiInstall() {
 	return root;
 }
 
-test("插件入口：config 声明提供方与四个模型；只服务 chat/completions；usage 读 pi 的登录状态", async (t) => {
+test("插件入口：config 声明提供方与模型表；支持动态读取 models-store.json；只服务 chat/completions；usage 读 pi 的登录状态", async (t) => {
 	const piDir = fakePiInstall();
 	t.after(() => fs.rmSync(piDir, { recursive: true, force: true }));
 	const hooks = await server({}, { piDir, node: process.execPath, debug: false, quota: false });
@@ -152,7 +152,7 @@ test("插件入口：config 声明提供方与四个模型；只服务 chat/comp
 	assert.equal(Object.keys(cfg.provider).length, 1);
 	const provider = cfg.provider[PROVIDER];
 	assert.equal(provider.npm, "@ai-sdk/openai-compatible");
-	assert.deepEqual(Object.keys(provider.models), ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
+	assert.deepEqual(Object.keys(provider.models), ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-3.5-flash-lite"]);
 	assert.deepEqual(await hooks.provider.models(provider), provider.models);
 	const loader = await hooks.auth.loader(async () => ({ type: "oauth" }));
 	assert.equal(loader.baseURL, `https://${PROVIDER}.via-pi.invalid/v1`);
@@ -162,6 +162,56 @@ test("插件入口：config 声明提供方与四个模型；只服务 chat/comp
 	assert.equal(badModel.status, 404);
 	assert.match((await badModel.json()).error.message, /not a model of the Google AI Ultra plan/);
 	assert.equal((await loader.fetch("https://x/v1/chat/completions", { method: "POST", body: "{bad" })).status, 400);
+
+	// 运行时写入新的 models-store.json：provider.models() 与请求入口热更新生效，无需重启插件。
+	fs.writeFileSync(
+		path.join(piDir, "models-store.json"),
+		JSON.stringify({
+			[PROVIDER]: {
+				models: [
+					{
+						id: "gemini-helium",
+						name: "Gemini Helium",
+						provider: PROVIDER,
+						type: "chat",
+						reasoning: true,
+						thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+						input: ["text", "image"],
+						contextWindow: 1048576,
+						maxTokens: 65536,
+					},
+					{
+						id: "gemini-future",
+						name: "Gemini Future",
+						provider: PROVIDER,
+						type: "chat",
+						reasoning: true,
+						thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+						input: ["text"],
+						contextWindow: 2097152,
+						maxTokens: 131072,
+					},
+					{
+						id: "gemini-image-only",
+						name: "Image Model",
+						provider: PROVIDER,
+						type: "image",
+					},
+				],
+				lastModified: Date.now() + 10_000,
+			},
+		}),
+	);
+	const refreshed = await hooks.provider.models(provider);
+	assert.deepEqual(Object.keys(refreshed), ["gemini-helium", "gemini-future"]);
+	assert.deepEqual(Object.keys(refreshed["gemini-helium"].variants), ["minimal", "low", "medium", "high", "xhigh"]);
+	assert.deepEqual(Object.keys(refreshed["gemini-future"].variants), ["low", "medium", "high", "xhigh", "max"]);
+	assert.equal(refreshed["gemini-future"].limit.context, 2097152);
+	assert.equal(refreshed["gemini-future"].limit.output, 131072);
+	// 新模型能通过白名单检查（由于消息为空返回 400，而不是 404 model_not_found）。
+	const accepted = await loader.fetch("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gemini-future", messages: [] }) });
+	assert.equal(accepted.status, 400);
+
 	const usage = await hooks.auth.usage();
 	assert.equal(usage.plan, "Google AI Ultra · via Pi");
 	assert.equal(usage.windows.length, 1);

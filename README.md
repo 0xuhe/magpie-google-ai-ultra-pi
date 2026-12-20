@@ -1,6 +1,6 @@
 # magpie-google-ai-ultra-pi
 
-把 Google AI Ultra 计划的四个 Gemini 模型接进 [magpie](https://github.com/yetone/magpie)（或 OpenCode），**全部经本机真实的 Pi CLI**：登录、令牌续期和每一次模型请求都由 `pi` 自己完成。插件进程不保存、不读取 Pi 的凭据，也不带任何 OAuth 客户端。唯一由插件代码发给 Google 的请求是[剩余额度查询](#剩余额度)，它在 Pi 进程内进行，可以关闭。
+把 Google AI Ultra 计划的 Gemini 模型接进 [magpie](https://github.com/yetone/magpie)（或 OpenCode），**全部经本机真实的 Pi CLI**：登录、令牌续期和每一次模型请求都由 `pi` 自己完成。插件进程不保存、不读取 Pi 的凭据，也不带任何 OAuth 客户端。唯一由插件代码发给 Google 的请求是[剩余额度查询](#剩余额度)，它在 Pi 进程内进行，可以关闭。
 
 调用方 agent（Claude Code、Codex、OpenCode、Pi……）像用别的提供方一样用 `google-ai-ultra/<模型>`；模型要调工具时，插件把调用经回环 HTTP 转回发起请求的 agent 执行，结果回来后 Pi 的工具循环原生续写（thought signature 留在 Pi 的上下文里）。
 
@@ -12,7 +12,7 @@ magpie plugin login google-ai-ultra      # 或在 magpie 界面里点登录
 magpie provider test google-ai-ultra
 ```
 
-- 模型：`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-3.5-flash-lite`（上下文 1048576，输出 65536）。思考等级跟随请求的 reasoning effort。
+- 模型：动态读取本机 Pi 的模型目录（合并 `@earendil-works/pi-ai` 内置目录与 `<piDir>/models-store.json`，读不到时回退到含 `gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-helium`、`gemini-3.5-flash-lite` 的默认目录）。Pi 更新目录后在 magpie 刷新模型列表即可同步；思考等级跟随请求的 reasoning effort。
 - 登录：在 magpie 里直接完成 Google 授权，见[登录](#登录)。Google 每 7 天要求重新登录一次。
 - 协议：只提供 Chat Completions（`@ai-sdk/openai-compatible`），流式与非流式都支持；工具调用、并行工具调用、`reasoning_content`、usage 都有。`max_tokens`、`temperature`、`top_p` 会转成 Google 的生成参数；`tool_choice`、`n > 1` 不支持。
 
@@ -78,7 +78,7 @@ magpie provider test google-ai-ultra
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `piDir` | `~/.pi/agent`（或 `PI_CODING_AGENT_DIR`） | Pi 的配置目录，用来找 CLI 与登录 |
+| `piDir` | `~/.pi/agent`（或 `PI_CODING_AGENT_DIR`） | Pi 的配置目录，用来找 CLI、登录与 `models-store.json` |
 | `node` | PATH 里的 `node` | 运行 pi 的 Node 可执行文件 |
 | `piCli` | 自动查找 | 可指定 npm 安装的 Pi 包目录或包内入口文件 |
 | `metrics` | `false` | 将每轮的分段耗时、会话复用模式、输出量和结果写入 stderr |
@@ -96,4 +96,4 @@ magpie provider test google-ai-ultra
 node --test          # 或 magpie 自带的 bun test
 ```
 
-`lib/bridge.mjs` 是主体（会话、工具转发、错误映射），`lib/chat.mjs` 负责 Chat Completions 的归一化与编码，`lib/pi-process.mjs` 负责找到并启动真实 pi，`lib/pi-login.mjs` 负责在 magpie 里登录，`lib/quota.mjs` 负责额度查询与解析，`pi-bridge-extension.ts` 和 `pi-quota-extension.ts` 是加载进 pi 的两个扩展。
+`lib/bridge.mjs` 是主体（会话、工具转发、错误映射），`lib/models.mjs` 负责从 Pi 动态读取并归一化模型目录，`lib/chat.mjs` 负责 Chat Completions 的归一化与编码，`lib/pi-process.mjs` 负责找到并启动真实 pi，`lib/pi-login.mjs` 负责在 magpie 里登录，`lib/quota.mjs` 负责额度查询与解析，`pi-bridge-extension.ts` 和 `pi-quota-extension.ts` 是加载进 pi 的两个扩展。
